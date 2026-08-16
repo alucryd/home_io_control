@@ -33,6 +33,8 @@ CONF_SYSTEM_KEY = "system_key"
 CONF_TX_POWER = "tx_power"
 CONF_PA_PIN = "pa_pin"
 CONF_RADIO_TYPE = "radio_type"
+CONF_SECOND_RADIO = "second_radio"
+CONF_SECOND_RADIO_ID = "_second_radio_id"
 # The band a `radio_type: bridle` co-processor is asked for (its PHY profile), and whether every Bridle
 # message is logged as a trace line (the recording format of session replay).
 CONF_BRIDLE_BAND = "bridle_band"
@@ -192,6 +194,9 @@ CONF_LR1121_BOOTLOADER_SWITCH_ID = "_lr1121_bootloader_switch_id"
 home_io_control_ns = cg.esphome_ns.namespace("home_io_control")
 IOHomeControlComponent = home_io_control_ns.class_(
     "IOHomeControlComponent", cg.Component, spi.SPIDevice
+)
+RadioSecondarySpi = home_io_control_ns.class_(
+    "RadioSecondarySpi", cg.Component, spi.SPIDevice
 )
 # Hub-level "Recover System Key" switch (key extraction, key_extraction_responder.cpp /
 # platform_hub_controls.h). Deliberately NOT exposed via a `switch:` platform entry: earlier

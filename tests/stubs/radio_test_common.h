@@ -225,9 +225,21 @@ class MockRadio : public esphome::home_io_control::RadioDriver {
     this->advance_manual_ms_(std::max(timeout_ms, 1u));
     return false;
   }
+  /// With set_deliver_on_check(true), delivers from the same queue as wait_for_packet(): RadioDualSX1276
+  /// fans two receivers in by polling, not blocking. Off by default, because the hub polls between
+  /// exchanges and would otherwise eat the replies its tests queue for wait_for_packet().
   bool check_for_packet(esphome::home_io_control::RadioRxPacket &packet) override {
-    (void) packet;
-    return false;
+    if (!deliver_on_check_ || rx_queue_.empty())
+      return false;
+    std::optional<esphome::home_io_control::RadioRxPacket> entry = rx_queue_.front().packet;
+    rx_queue_.pop_front();
+    if (!entry.has_value()) {
+      return false;  // Queued silence, same meaning as in wait_for_packet(): nothing this pass.
+    }
+    packet = *entry;
+    if (emulate_capture_lifecycle_)
+      this->populate_capture_base_(true, packet.freq_hz, -55, packet.data, packet.len, packet.data, packet.len);
+    return true;
   }
   void change_frequency(uint32_t freq_hz) override {
     freq_history_.push_back(freq_hz);
@@ -410,6 +422,7 @@ class MockRadio : public esphome::home_io_control::RadioDriver {
   /// a capture directly via set_last_capture_rssi() and would simply have it wiped; on for tests
   /// that care a later empty wait must not erase an earlier informative one.
   void set_emulate_capture_lifecycle(bool on) { emulate_capture_lifecycle_ = on; }
+  void set_deliver_on_check(bool on) { deliver_on_check_ = on; }
   int get_send_count() const { return send_count_; }
   /// Every timeout the engine handed to wait_for_packet(), in order. Lets tests observe the
   /// response window an exchange budgeted without depending on the host clock stubs.
@@ -478,6 +491,7 @@ class MockRadio : public esphome::home_io_control::RadioDriver {
   bool model_tx_airtime_{false};
   uint32_t rx_latency_ms_{0};
   bool emulate_capture_lifecycle_{false};
+  bool deliver_on_check_{false};
   uint32_t channel_check_ms_{esphome::home_io_control::SX1276_CHANNEL_CHECK_MS};
   uint32_t tx_setup_ms_{esphome::home_io_control::SX1276_TX_SETUP_MS};
 };

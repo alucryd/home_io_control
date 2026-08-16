@@ -45,6 +45,8 @@ from .hub_names import (
     CONF_RECOVER_ONEWAY_KEY_SWITCH_ID,
     CONF_RST_PIN,
     CONF_SCAN_PAIRED_DEVICES_BUTTON,
+    CONF_SECOND_RADIO,
+    CONF_SECOND_RADIO_ID,
     CONF_SYSTEM_KEY,
     CONF_TCXO_VOLTAGE,
     CONF_TIME_ID,
@@ -54,6 +56,7 @@ from .hub_names import (
     IOHomeControlComponent,
     IOHomeRecoverOneWayKeySwitch,
     MIN_ESPHOME_VERSION,
+    RadioSecondarySpi,
 )
 from .hub_validators import (
     BRIDLE_BANDS,
@@ -139,6 +142,18 @@ AUTO_LOAD = [
 ]
 MULTI_CONF = False
 
+# Second radio on a dual-SX1276 board. Only the chip select, reset and DIO0 lines differ — clock,
+# MOSI and MISO are the hub's own bus — so those are all this asks for. DIO4 is optional for the
+# same reason it is on the primary: it only carries preamble-detect.
+SECOND_RADIO_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(CONF_SECOND_RADIO_ID): cv.declare_id(RadioSecondarySpi),
+        cv.Required(CONF_RST_PIN): pins.internal_gpio_output_pin_schema,
+        cv.Required(CONF_DIO0_PIN): pins.internal_gpio_input_pin_schema,
+        cv.Optional(CONF_DIO4_PIN): pins.internal_gpio_input_pin_schema,
+    }
+).extend(cv.COMPONENT_SCHEMA).extend(spi.spi_device_schema(True, 8e6, "mode0"))
+
 
 FINAL_VALIDATE_SCHEMA = final_validate
 
@@ -189,6 +204,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_DIAGNOSTIC_PROBES, default=False): cv.boolean,
             # The `time:` entry a heater's clock is set from (a climate entry's `sync_clock: true`, ADR 0144).
             cv.Optional(CONF_TIME_ID): cv.use_id(time_component.RealTimeClock),
+            cv.Optional(CONF_SECOND_RADIO): SECOND_RADIO_SCHEMA,
             cv.Optional(CONF_LR1121_FIRMWARE_UPDATE): LR1121_FIRMWARE_UPDATE_SCHEMA,
             cv.Optional(CONF_BRIDGE_FIRMWARE_UPDATE): BRIDGE_FIRMWARE_UPDATE_SCHEMA,
             cv.Optional(tuning_module.CONF_TUNING): tuning_module.TUNING_CONFIG_SCHEMA,
@@ -301,6 +317,19 @@ async def to_code(config):
     cg.add(var.set_pa_pin(config[CONF_PA_PIN]))
 
     cg.add(var.set_radio_type(config[CONF_RADIO_TYPE]))
+
+    if CONF_SECOND_RADIO in config:
+        second = config[CONF_SECOND_RADIO]
+        secondary = cg.new_Pvariable(second[CONF_SECOND_RADIO_ID])
+        await cg.register_component(secondary, second)
+        # Registered as its own SPI device so ESPHome drives the second chip select and keeps
+        # arbitrating the shared bus between the two radios.
+        await spi.register_spi_device(secondary, second)
+        cg.add(var.set_secondary_spi(secondary))
+        cg.add(var.set_secondary_rst_pin(await cg.gpio_pin_expression(second[CONF_RST_PIN])))
+        cg.add(var.set_secondary_dio0_pin(await cg.gpio_pin_expression(second[CONF_DIO0_PIN])))
+        if CONF_DIO4_PIN in second:
+            cg.add(var.set_secondary_dio4_pin(await cg.gpio_pin_expression(second[CONF_DIO4_PIN])))
 
     cg.add(var.set_tcxo_voltage(config.get(CONF_TCXO_VOLTAGE, TCXO_VOLTAGE_OPTIONS["1_8V"])))
 
