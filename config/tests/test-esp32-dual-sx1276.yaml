@@ -35,7 +35,7 @@ external_components:
       path: ../components
 
 home_io_control:
-  # Primary: transmits, and stays pinned to the command channel.
+  # Primary: transmits, and follows the hub's channel like a single radio.
   cs_pin: 18
   rst_pin: 14
   dio0_pin: 26

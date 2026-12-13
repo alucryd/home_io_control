@@ -14,18 +14,14 @@
 /// whole feature: it presents one RadioDriver to the layers above, so ExchangeEngine, the hub loop
 /// and the hop logic are untouched and keep working exactly as they do on a single-radio board.
 ///
-/// Channel policy: the primary is **pinned to CH2** and does all transmitting; the secondary
-/// alternates between CH1 and CH3. CH2 is where every command goes out and where most replies were
-/// observed to land, so it is never given up; the other two are covered half the time each, which
-/// is strictly more than the third a lone hopping receiver manages and never leaves the busiest
-/// channel unwatched.
-///
-/// A consequence worth knowing: this driver deliberately **ignores the channel it is asked to tune
-/// to**. The hub's hop walk reads get_current_freq() to pick a successor, so a pinned primary would
-/// otherwise make it request the same channel forever and strand the secondary there. Each
-/// change_frequency() call instead advances the secondary to the other scan channel, which turns
-/// the existing hop into the thing that drives the sweep without the hub needing to know any of
-/// this.
+/// Channel policy: the primary **behaves exactly like a single radio** — it does all transmitting,
+/// follows every retune the hub asks for (a request's channel, the channel its answer comes back on,
+/// the idle hop across all three) and reports its channel from get_current_freq(). The secondary
+/// only ever listens, always on one of the two channels the primary is not on, and alternates between
+/// them on every hop so both are swept. The hub sends requests on all three channels and expects the
+/// answer on the request's channel, so pinning either radio to one channel would lose
+/// replies a single radio would have heard; following the hub keeps the dual board a strict superset
+/// of the single one.
 
 #include "radio_interface.h"
 
@@ -43,7 +39,7 @@ class RadioDualSX1276 : public RadioDriver {
   /// pairing, none of which is SX1276-specific, and taking drivers lets that logic be tested
   /// against doubles instead of against register programming another suite already covers.
   /// @param primary   Receiver that transmits and holds the exchange's channel. Must not be null.
-  /// @param secondary Receive-only companion, parked one channel ahead. Must not be null.
+  /// @param secondary Receive-only companion, always on a channel the primary is not on. Must not be null.
   RadioDualSX1276(RadioDriver *primary, RadioDriver *secondary)
       : RadioDriver(nullptr), primary_(primary), secondary_(secondary) {}
 
@@ -55,17 +51,15 @@ class RadioDualSX1276 : public RadioDriver {
   RadioDualSX1276(const RadioDualSX1276 &) = delete;
   RadioDualSX1276 &operator=(const RadioDualSX1276 &) = delete;
 
-  /// Channel the primary never leaves: the one commands are transmitted on.
-  static constexpr uint32_t PINNED_CHANNEL = FREQ_CH2;
-
-  /// @brief The scan channel the secondary moves to next.
+  /// @brief The channel the secondary moves to next.
   ///
-  /// Alternates between the two channels the pinned primary does not cover. Never returns
-  /// PINNED_CHANNEL — a secondary that joined the primary would leave a third of the air unwatched
-  /// while adding nothing.
+  /// Alternates between the two channels the primary is not on. Never returns @p primary — a
+  /// secondary that joined the primary would leave a third of the air unwatched while adding nothing.
   /// @param current Channel the secondary is on now.
-  /// @return The other scan channel.
-  [[nodiscard]] static uint32_t next_scan_channel(uint32_t current);
+  /// @param primary Channel the primary is on.
+  /// @return The other channel of the two the primary leaves free (the first of them when
+  ///         @p current is not one of them).
+  [[nodiscard]] static uint32_t next_scan_channel(uint32_t current, uint32_t primary);
 
   /// @copydoc RadioDriver::init
   bool init() override;
@@ -93,11 +87,12 @@ class RadioDualSX1276 : public RadioDriver {
   }
   /// @copydoc RadioDriver::retune_for_reading
   ///
-  /// Moves the primary, unlike change_frequency(): the clear-channel check reads the primary's RSSI,
-  /// so it has to sit on the channel being measured. send_packet() puts it back on its pin.
+  ///
+  /// The clear-channel check reads the primary's RSSI, so the primary moves; the secondary only
+  /// steps aside if it was on that channel.
   void retune_for_reading(uint32_t freq_hz) override {
     this->primary_->retune_for_reading(freq_hz);
-    this->current_freq_ = this->primary_->get_current_freq();
+    this->follow_primary_(false);
   }
   /// @copydoc RadioDriver::cca_settle_us
   [[nodiscard]] uint32_t cca_settle_us() const override { return this->primary_->cca_settle_us(); }
@@ -158,6 +153,10 @@ class RadioDualSX1276 : public RadioDriver {
   void dump_debug() override;
 
  protected:
+  /// Record the primary's channel as this driver's, and keep the secondary off it. With @p advance
+  /// the secondary also steps to the other free channel (a hop: that is what sweeps both); without it
+  /// the secondary only moves if the primary just landed on its channel.
+  void follow_primary_(bool advance);
   /// Adopt a receiver's capture as this composite's own, so get_last_capture() describes the frame
   /// that was actually received rather than whichever radio happened to be polled last.
   void adopt_capture_(const RadioDriver &from) { this->last_capture_ = from.get_last_capture(); }

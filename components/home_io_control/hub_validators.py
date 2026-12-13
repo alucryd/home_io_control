@@ -81,9 +81,9 @@ RADIO_TYPE_OPTIONS = {
     "sx1262": "sx1262",
     "lr1121": "lr1121",
     "bridle": "bridle",
-    # Two SX1276s on one SPI bus. One is pinned to the command channel and the other sweeps the
-    # remaining two, so a reply on a channel a single receiver would have been hopping away from
-    # is still heard. See radio_dual_sx1276.h.
+    # Two SX1276s on one SPI bus. One behaves like a single radio and the other listens on one of
+    # the two channels it is not on, so a reply on a channel a single receiver would have been
+    # hopping away from is still heard. See radio_dual_sx1276.h.
     "dual_sx1276": "dual_sx1276",
 }
 

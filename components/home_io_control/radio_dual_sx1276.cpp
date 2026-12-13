@@ -14,7 +14,23 @@ namespace home_io_control {
 
 static const char *const TAG = "home_io_control.dual_sx1276";
 
-uint32_t RadioDualSX1276::next_scan_channel(uint32_t current) { return current == FREQ_CH1 ? FREQ_CH3 : FREQ_CH1; }
+uint32_t RadioDualSX1276::next_scan_channel(uint32_t current, uint32_t primary) {
+  uint32_t free[2]{};
+  size_t n = 0;
+  for (uint32_t ch : {FREQ_CH1, FREQ_CH2, FREQ_CH3}) {
+    if (ch != primary && n < 2)
+      free[n++] = ch;
+  }
+  return current == free[0] ? free[1] : free[0];
+}
+
+void RadioDualSX1276::follow_primary_(bool advance) {
+  const uint32_t primary = this->primary_->get_current_freq();
+  const uint32_t secondary = this->secondary_->get_current_freq();
+  if (advance || secondary == primary)
+    this->secondary_->change_frequency(next_scan_channel(secondary, primary));
+  this->current_freq_ = primary;
+}
 
 bool RadioDualSX1276::init() {
   if (!this->primary_->init()) {
@@ -28,25 +44,20 @@ bool RadioDualSX1276::init() {
     ESP_LOGE(TAG, "Secondary SX1276 failed to initialize");
     return false;
   }
-  // Park the pair: primary on the command channel for good, secondary on the first scan channel.
-  this->primary_->change_frequency(PINNED_CHANNEL);
+  // Start where a single radio starts, with the secondary on another channel.
+  this->primary_->change_frequency(FREQ_CH2);
   this->secondary_->change_frequency(FREQ_CH1);
-  this->current_freq_ = PINNED_CHANNEL;
+  this->current_freq_ = FREQ_CH2;
   ESP_LOGI(TAG, "Dual SX1276 initialized (primary + secondary receiver)");
   return true;
 }
 
 TxResult RadioDualSX1276::send_packet(const uint8_t *data, uint8_t len, const RadioTxConfig &tx_config) {
-  // Only the primary transmits. The secondary stays in receive throughout, so a reply that lands
-  // on its channel during or immediately after this transmission is still captured — the pair has
-  // no transmit/receive turnaround between them the way a single radio does.
+  // Only the primary transmits, and it stays on the frame's channel afterwards: the answer comes back
+  // there. The secondary stays in receive throughout, so a frame on its channel during or right after
+  // this transmission is still captured.
   const TxResult result = this->primary_->send_packet(data, len, tx_config);
-  // A transmission retunes the radio it goes out on. Commands use CH2 so this is normally a no-op,
-  // but anything transmitting elsewhere would otherwise leave the primary stranded off its pin and
-  // silently cost the coverage this board exists to buy.
-  if (this->primary_->get_current_freq() != PINNED_CHANNEL)
-    this->primary_->change_frequency(PINNED_CHANNEL);
-  this->current_freq_ = PINNED_CHANNEL;
+  this->follow_primary_(false);
   return result;
 }
 
@@ -86,15 +97,10 @@ bool RadioDualSX1276::check_for_packet(RadioRxPacket &packet) {
 }
 
 void RadioDualSX1276::change_frequency(uint32_t freq_hz) {
-  // `freq_hz` is intentionally unused. Callers are the hub's hop walk and discovery, both of which
-  // simply want "move on"; honouring the request would drag the primary off CH2, and because the
-  // walk derives its next channel from get_current_freq() a pinned primary makes it ask for the
-  // same one every time. Advancing the secondary here is what turns those calls into a real sweep.
-  (void) freq_hz;
-  this->secondary_->change_frequency(next_scan_channel(this->secondary_->get_current_freq()));
-  if (this->primary_->get_current_freq() != PINNED_CHANNEL)
-    this->primary_->change_frequency(PINNED_CHANNEL);
-  this->current_freq_ = PINNED_CHANNEL;
+  // The primary goes where the hub asks, like a single radio; each hop also moves the secondary to
+  // the other free channel, so the pair sweeps all three between them.
+  this->primary_->change_frequency(freq_hz);
+  this->follow_primary_(true);
 }
 
 void RadioDualSX1276::set_mode_rx() {

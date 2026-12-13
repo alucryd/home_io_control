@@ -38,49 +38,50 @@ static RadioRxPacket make_packet(uint8_t marker) {
 
 // --- Channel policy ------------------------------------------------------
 
-TEST(RadioDualSX1276, ScanChannelAlternatesAndNeverTakesThePinnedOne) {
-  // A secondary that wandered onto CH2 would duplicate the primary and leave a third of the air
-  // unwatched while adding nothing.
-  uint32_t ch = FREQ_CH1;
-  for (int i = 0; i < 6; i++) {
-    ch = RadioDualSX1276::next_scan_channel(ch);
-    EXPECT_NE(ch, RadioDualSX1276::PINNED_CHANNEL) << "the scan must never land on the pinned channel";
+TEST(RadioDualSX1276, ScanChannelAlternatesAndNeverTakesThePrimarysChannel) {
+  // A secondary on the primary's channel would duplicate it and leave a third of the air unwatched.
+  for (uint32_t primary : {FREQ_CH1, FREQ_CH2, FREQ_CH3}) {
+    std::set<uint32_t> seen;
+    uint32_t ch = primary;  // the case follow_primary_() has to fix: secondary landed on the primary
+    for (int i = 0; i < 4; i++) {
+      ch = RadioDualSX1276::next_scan_channel(ch, primary);
+      EXPECT_NE(ch, primary);
+      seen.insert(ch);
+    }
+    EXPECT_EQ(seen.size(), 2u) << "the secondary must alternate over both free channels";
   }
-  EXPECT_EQ(RadioDualSX1276::next_scan_channel(FREQ_CH1), FREQ_CH3);
-  EXPECT_EQ(RadioDualSX1276::next_scan_channel(FREQ_CH3), FREQ_CH1);
 }
 
-TEST(RadioDualSX1276, HoppingHoldsThePinnedChannelAndSweepsTheOtherTwo) {
+TEST(RadioDualSX1276, HoppingMovesThePrimaryAndKeepsTheSecondaryOnAnotherChannel) {
   DualFixture f;
-  f.primary->change_frequency(RadioDualSX1276::PINNED_CHANNEL);
-  f.secondary->change_frequency(FREQ_CH1);
+  f.radio.init();
 
-  std::set<uint32_t> scanned;
-  for (int i = 0; i < 4; i++) {
-    // The hub's hop passes whatever its walk computed; this driver ignores it by design.
-    f.radio.change_frequency(FREQ_CH3);
-    EXPECT_EQ(f.primary->get_current_freq(), RadioDualSX1276::PINNED_CHANNEL)
-        << "the primary must never leave the channel commands go out on";
-    scanned.insert(f.secondary->get_current_freq());
+  std::set<uint32_t> secondary_seen;
+  for (uint32_t ch : {FREQ_CH3, FREQ_CH1, FREQ_CH2, FREQ_CH3, FREQ_CH1, FREQ_CH2}) {
+    f.radio.change_frequency(ch);
+    EXPECT_EQ(f.primary->get_current_freq(), ch) << "the primary follows the hub like a single radio";
+    EXPECT_EQ(f.radio.get_current_freq(), ch);
+    EXPECT_NE(f.secondary->get_current_freq(), ch) << "the pair must always cover two channels";
+    secondary_seen.insert(f.secondary->get_current_freq());
   }
-  EXPECT_EQ(scanned, (std::set<uint32_t>{FREQ_CH1, FREQ_CH3}))
-      << "repeated hops must cover both remaining channels, not stick on one";
+  EXPECT_EQ(secondary_seen.size(), 3u) << "over a full walk the secondary visits every channel";
 }
 
-TEST(RadioDualSX1276, TransmittingElsewhereStillLeavesThePrimaryPinned) {
-  // A transmission retunes the radio it goes out on; without restoring the pin, one such frame
-  // would silently cost the coverage this board exists to buy.
+TEST(RadioDualSX1276, TheAnswerIsAwaitedOnTheRequestsChannel) {
+  // Requests go out on any channel and the answer comes back on the same one: the primary must stay
+  // there after the send, and the secondary step aside if it was on it.
   DualFixture f;
-  f.primary->change_frequency(RadioDualSX1276::PINNED_CHANNEL);
+  f.radio.init();  // primary CH2, secondary CH1
 
   RadioTxConfig cfg;
-  cfg.freq_hz = FREQ_CH3;
+  cfg.freq_hz = FREQ_CH1;
   cfg.preamble_len = SHORT_PREAMBLE;
   const uint8_t frame[] = {0xC8, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x31};
   f.radio.send_packet(frame, sizeof(frame), cfg);
 
-  EXPECT_EQ(f.primary->get_current_freq(), RadioDualSX1276::PINNED_CHANNEL);
-  EXPECT_EQ(f.radio.get_current_freq(), RadioDualSX1276::PINNED_CHANNEL);
+  EXPECT_EQ(f.primary->get_current_freq(), FREQ_CH1);
+  EXPECT_EQ(f.radio.get_current_freq(), FREQ_CH1);
+  EXPECT_NE(f.secondary->get_current_freq(), FREQ_CH1);
 }
 
 // --- Receive fan-in --------------------------------------------------------
@@ -136,18 +137,16 @@ TEST(RadioDualSX1276, IdentifiesItselfAsThePair) {
 }
 
 // ============================================================================
-// Integration with the hub's own rotation.
-//
-// The composite reports a constant channel from get_current_freq(), and ExchangeEngine's
-// hop_frequency() both derives its next channel from that value and loops until it lands on one
-// that is not `skip_freq`. Those two facts have to be checked together: a pinned reading is exactly
-// the input that could make that loop spin, and no test of either side alone would show it.
+// Integration with the hub's own rotation: ExchangeEngine::hop_frequency() derives its next channel
+// from get_current_freq() and loops until it is not `skip_freq`, so the composite must report the
+// channel it really moved to.
 // ============================================================================
 
-TEST(RadioDualSX1276, SurvivesEveryHopSkipValueTheEngineCanAskFor) {
+TEST(RadioDualSX1276, TheEnginesHopWalksThePrimaryAndSkipsTheRequestChannel) {
   auto *primary = new MockRadio();
   auto *secondary = new MockRadio();
   RadioDualSX1276 dual(primary, secondary);
+  dual.init();
   RadioDriver *as_driver = &dual;
 
   TuningConfig tuning;
@@ -157,31 +156,23 @@ TEST(RadioDualSX1276, SurvivesEveryHopSkipValueTheEngineCanAskFor) {
   // for each possible request channel.
   for (uint32_t skip :
        {0u, static_cast<uint32_t>(FREQ_CH1), static_cast<uint32_t>(FREQ_CH2), static_cast<uint32_t>(FREQ_CH3)}) {
-    std::set<uint32_t> scanned;
+    std::set<uint32_t> visited;
     for (int i = 0; i < 4; i++) {
-      engine.hop_frequency(skip);  // must terminate — a pinned reading could otherwise spin it
-      EXPECT_EQ(primary->get_current_freq(), RadioDualSX1276::PINNED_CHANNEL)
-          << "the primary stays on the command channel whatever the engine asks for";
-      scanned.insert(secondary->get_current_freq());
+      engine.hop_frequency(skip);
+      EXPECT_NE(primary->get_current_freq(), skip);
+      EXPECT_NE(secondary->get_current_freq(), primary->get_current_freq());
+      visited.insert(primary->get_current_freq());
     }
-    EXPECT_EQ(scanned, (std::set<uint32_t>{FREQ_CH1, FREQ_CH3}))
-        << "the secondary still sweeps both scan channels for skip=" << skip;
+    EXPECT_EQ(visited.size(), skip == 0 ? 3u : 2u) << "the primary walks every allowed channel for skip=" << skip;
   }
 }
 
-// The clear-channel check retunes and then reads the primary's RSSI, so the primary must leave its pin to
-// measure another channel (change_frequency() would only move the secondary), and come back after the send.
 TEST(RadioDualSX1276, AChannelCheckMeasuresTheRequestedChannelOnThePrimary) {
   DualFixture f;
-  f.radio.init();
+  f.radio.init();  // secondary on CH1
 
   (void) f.radio.measure_channel_level(FREQ_CH1);
   ASSERT_FALSE(f.primary->rssi_read_freqs().empty());
   EXPECT_EQ(f.primary->rssi_read_freqs().back(), FREQ_CH1);
-
-  RadioTxConfig cfg{};
-  cfg.freq_hz = FREQ_CH1;
-  const uint8_t frame[] = {0x01};
-  f.radio.send_packet(frame, sizeof(frame), cfg);
-  EXPECT_EQ(f.primary->get_current_freq(), RadioDualSX1276::PINNED_CHANNEL);
+  EXPECT_NE(f.secondary->get_current_freq(), FREQ_CH1) << "the secondary steps aside, it does not duplicate";
 }
